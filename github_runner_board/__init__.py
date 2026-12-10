@@ -33,6 +33,22 @@ HISTORY_LOOKBACK_SECONDS = 24 * 60 * 60
 HISTORY_RECHECK_SECONDS = 10 * 60
 GITHUB_HOSTED_LANE_ID = "github-hosted"
 EXECUTION_HAS_RUNNER_SQL = "(COALESCE(e.runner_id, '') NOT IN ('', '0') OR COALESCE(e.runner_name, '') <> '')"
+# GitHub can assign a new job ID to an unchanged execution after a partial rerun.
+# Keep the original ID when the run, job, runner and actual timestamps match.
+RECENT_EXECUTIONS_SQL = f"""
+    WITH recent_executions AS (
+        SELECT e.*, ROW_NUMBER() OVER (
+            PARTITION BY e.run_id, e.job_name,
+                COALESCE('id:' || NULLIF(NULLIF(e.runner_id, ''), '0'), 'name:' || e.runner_name),
+                e.started_at, e.completed_at,
+                CASE WHEN COALESCE(e.run_id, '') = '' OR e.started_at IS NULL THEN e.job_id END
+            ORDER BY LENGTH(e.job_id), e.job_id
+        ) AS execution_rank
+        FROM job_executions e
+        WHERE julianday(e.completed_at) BETWEEN julianday(?) AND julianday(?)
+          AND {EXECUTION_HAS_RUNNER_SQL}
+    )
+"""
 SCRIPT_DIR = Path(__file__).resolve().parent
 HTML_PATH = SCRIPT_DIR / "static" / "index.html"
 LAUNCH_AGENT_LABEL = "io.github.runner-board"
@@ -386,11 +402,10 @@ class BoardStore:
         with self.lock:
             # Older data can have a duration sample without a corresponding job execution.
             rows = self.connection.execute(
-                f"""
+                RECENT_EXECUTIONS_SQL + """
                 SELECT e.workflow, e.job_name, e.labels_json, NULL, e.duration_seconds
-                FROM job_executions e
-                WHERE julianday(e.completed_at) BETWEEN julianday(?) AND julianday(?)
-                  AND e.status = 'completed' AND {EXECUTION_HAS_RUNNER_SQL}
+                FROM recent_executions e
+                WHERE e.execution_rank = 1 AND e.status = 'completed'
                 UNION ALL
                 SELECT s.workflow, s.job_name, NULL, NULLIF(s.lane, 'unknown'), s.duration_seconds
                 FROM duration_samples s
@@ -488,15 +503,14 @@ class BoardStore:
     def recent_executions(self, cutoff: dt.datetime, now: dt.datetime) -> list[dict[str, Any]]:
         with self.lock:
             rows = self.connection.execute(
-                f"""
+                RECENT_EXECUTIONS_SQL + """
                 SELECT e.job_id, e.run_id, e.workflow, e.job_name, e.runner_id, e.runner_name, e.labels_json,
                        e.status, e.conclusion, e.created_at, e.started_at, e.completed_at, e.html_url,
                        e.duration_seconds, e.head_branch, e.event, e.pull_request_number, e.pull_request_url,
                        e.run_display_title, f.predicted_start_at, f.predicted_end_at
-                FROM job_executions e
+                FROM recent_executions e
                 LEFT JOIN job_forecasts f ON f.job_id = e.job_id
-                WHERE julianday(e.completed_at) BETWEEN julianday(?) AND julianday(?)
-                  AND {EXECUTION_HAS_RUNNER_SQL}
+                WHERE e.execution_rank = 1
                 ORDER BY COALESCE(e.started_at, e.completed_at)
                 """,
                 (timestamp(cutoff), timestamp(now)),

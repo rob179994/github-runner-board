@@ -174,6 +174,36 @@ class RunnerBoardTests(unittest.TestCase):
             self.assertEqual(stats[MODULE.BoardStore.key("CI", "test", "mini-linux")]["sampleSize"], 1)
             self.assertEqual(stats[MODULE.BoardStore.key("CI", "test", None)]["sampleSize"], 2)
 
+    def test_partial_rerun_copies_count_as_one_execution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = MODULE.BoardStore(Path(directory))
+            now = MODULE.parse_timestamp("2026-12-10T13:30:00Z")
+            cutoff = now - MODULE.dt.timedelta(hours=24)
+            original = {
+                "jobId": 99, "runId": 42, "workflow": "CI", "name": "test",
+                "runnerId": 7, "runner": "runner-a", "labels": ["mini-linux"],
+                "startedAt": "2026-12-10T13:21:00Z", "completedAt": "2026-12-10T13:23:00Z",
+                "durationSeconds": 120,
+            }
+            store.add_executions([
+                {**original, "jobId": 100},
+                original,
+                {**original, "jobId": 101, "startedAt": "2026-12-10T13:24:00Z", "completedAt": "2026-12-10T13:26:00Z"},
+                {**original, "jobId": 102, "runnerId": 8, "runner": "runner-b"},
+                {**original, "jobId": 103, "runId": 43},
+            ])
+            store.add_samples([("100", "CI", "test", "mini-linux", 120, original["completedAt"])])
+            collector = MODULE.Collector(MODULE.GitHubClient("owner/repository"), store)
+            with patch.object(MODULE, "utc_now", return_value=now):
+                state = collector._build_state([], [], MODULE.timestamp(now), [])
+
+            self.assertCountEqual([job["id"] for job in state["history"]], ["99", "101", "102", "103"])
+            self.assertEqual(state["historySummary"], {
+                "completedJobs": 4, "runnerSeconds": 480, "averageJobSeconds": 120,
+            })
+            key = MODULE.BoardStore.key("CI", "test", "mini-linux")
+            self.assertEqual(store.duration_stats(cutoff, now)[key]["sampleSize"], 4)
+
     def test_duration_stats_use_the_rolling_window_and_prune_expired_samples(self):
         with tempfile.TemporaryDirectory() as directory:
             store = MODULE.BoardStore(Path(directory))
