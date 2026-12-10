@@ -128,6 +128,10 @@
   const timelineView = { rangeMs: DEFAULT_TIMELINE_RANGE_MS, centerMs: null, startMs: null, trackWidth: 0, pixelsPerMs: 0, timeScale: null, squashGaps: false, initialized: false, settingScroll: false, userAdjusted: false };
   const $ = (id) => document.getElementById(id);
   const date = (value) => value ? new Date(value) : null;
+  const timeOr = (value, fallback) => {
+    const time = date(value)?.getTime();
+    return Number.isFinite(time) ? time : fallback;
+  };
   const minutes = (seconds) => { if (seconds == null) return "—"; if (seconds < 60) return `${Math.round(seconds)}s`; return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`; };
   const duration = (seconds) => {
     if (!Number.isFinite(seconds)) return "—";
@@ -157,7 +161,10 @@
   function render(data, followNow = !timelineView.initialized) {
     state.data = data;
     const runners = data.runners || [], jobs = data.jobs || [], history = data.history || [];
-    const queued = jobs.filter((job) => !job.runner && WAITING_STATUSES.has(job.status));
+    const queued = jobs
+      .filter((job) => !job.runner && WAITING_STATUSES.has(job.status))
+      .sort((left, right) => timeOr(left.predictedStartAt, Number.MAX_SAFE_INTEGER) -
+        timeOr(right.predictedStartAt, Number.MAX_SAFE_INTEGER));
     const active = jobs.filter((job) => job.runner || job.status === "in_progress");
     $("repository").textContent = data.repository || "GitHub Actions";
     $("online").textContent = runners.filter((runner) => runner.status === "online").length;
@@ -282,17 +289,15 @@
       const status = virtualLane ? "" : runner ? (runner.status === "online" ? (runner.busy ? "busy" : "idle") : runner.status) : (lane.historicalOnly ? "history" : "waiting");
       const statusClass = virtualLane ? "" : runner ? (runner.status === "online" ? (runner.busy ? "busy" : "idle") : "offline") : (lane.historicalOnly ? "history" : "waiting");
       const rowEnds = [];
-      const positionedJobs = laneJobs.map((job) => {
+      const positionedJobs = laneJobs.flatMap((job) => {
         const timeRange = timelineJobRange(job);
-        const startAt = timeRange?.startAt;
-        const endAt = timeRange?.endAt || 0;
-        if (!startAt || endAt <= start || startAt >= end) return null;
+        if (!timeRange || timeRange.endAt <= start || timeRange.startAt >= end) return [];
+        return [{job, ...timeRange}];
+      }).sort((left, right) => left.startAt - right.startAt);
+      const blocks = positionedJobs.map(({job, startAt, endAt}) => {
         let row = rowEnds.findIndex((rowEnd) => rowEnd <= startAt);
         if (row < 0) row = rowEnds.length;
         rowEnds[row] = endAt;
-        return { job, startAt, endAt, row };
-      }).filter(Boolean);
-      const blocks = positionedJobs.map(({job, startAt, endAt, row}) => {
         const kind = job.historical ? `historical ${outcomeClass(job)}` : job.predictionConfidence === "blocked" ? "blocked" : job.runner ? "active" : job.predictionConfidence === "unknown" ? "unknown" : "forecast";
         const left = offset(Math.max(startAt, start));
         const width = Math.max(2, offset(Math.min(endAt, end)) - left);
@@ -432,7 +437,9 @@
   }
   function renderHistory(jobs) {
     if (!jobs.length) { $("history-list").innerHTML = "<div class=\"muted\">No completed actions in the last 24 hours.</div>"; return; }
-    $("history-list").innerHTML = jobs.slice().reverse().map((job) => {
+    const newestFirst = jobs.slice().sort((left, right) =>
+      timeOr(right.completedAt, Number.MIN_SAFE_INTEGER) - timeOr(left.completedAt, Number.MIN_SAFE_INTEGER));
+    $("history-list").innerHTML = newestFirst.map((job) => {
       const source = jobSource(job);
       const runner = job.runner || "github-hosted";
       const completed = job.completedAt ? `completed ${shortDate(job.completedAt)}` : "completion unknown";
