@@ -93,9 +93,9 @@
     <div class="stat"><div class="stat-label">Busy now</div><div class="stat-value" id="busy">—</div></div>
     <div class="stat"><div class="stat-label">Queued jobs</div><div class="stat-value" id="queued">—</div></div>
     <div class="stat"><div class="stat-label">Oldest queue wait</div><div class="stat-value" id="oldest">—</div></div>
-    <div class="stat"><div class="stat-label">Runs completed · 24h</div><div class="stat-value" id="completed-runs">—</div></div>
-    <div class="stat"><div class="stat-label">Runner time · 24h</div><div class="stat-value" id="runner-time">—</div></div>
-    <div class="stat"><div class="stat-label">Average duration · 24h</div><div class="stat-value" id="average-duration">—</div></div>
+    <div class="stat"><div class="stat-label">Jobs completed · 24h</div><div class="stat-value" id="completed-jobs">—</div></div>
+    <div class="stat" title="Time inside the last 24 hours summed across runners for jobs that finished. Parallel jobs add to the total independently."><div class="stat-label">Completed job runner time · 24h</div><div class="stat-value" id="runner-time">—</div></div>
+    <div class="stat" title="Average full duration of jobs that finished in the last 24 hours."><div class="stat-label">Avg. completed job duration · 24h</div><div class="stat-value" id="average-duration">—</div></div>
   </section>
   <section class="board" aria-label="Runner timeline"><div id="timeline"></div></section>
   <section class="job-section"><h2>Queue</h2><div class="queue-list" id="queue-list"></div></section>
@@ -165,10 +165,10 @@
     $("queued").textContent = queued.length;
     const oldest = queued.reduce((max, job) => Math.max(max, job.queueSeconds || 0), 0);
     $("oldest").textContent = oldest ? minutes(oldest) : "—";
-    const totalRuntime = history.reduce((total, job) => total + (Number(job.durationSeconds) || 0), 0);
-    $("completed-runs").textContent = history.length;
-    $("runner-time").textContent = duration(totalRuntime);
-    $("average-duration").textContent = history.length ? duration(totalRuntime / history.length) : "—";
+    const summary = data.historySummary;
+    $("completed-jobs").textContent = summary?.completedJobs ?? "—";
+    $("runner-time").textContent = duration(summary?.runnerSeconds);
+    $("average-duration").textContent = duration(summary?.averageJobSeconds);
     updateRefresh(data);
     const error = data.collector?.error;
     $("error").hidden = !error;
@@ -401,9 +401,23 @@
     if (!jobs.length) { $("queue-list").innerHTML = "<div class=\"muted\">Nothing is waiting for a runner.</div>"; return; }
     $("queue-list").innerHTML = jobs.map((job) => {
       const blocked = job.predictionConfidence === "blocked";
-      const estimate = blocked ? job.blockedReason : job.predictedStartAt ? `Likely start ${clock(job.predictedStartAt)}${job.estimate?.sampleSize ? ` · p90 ${minutes(job.estimate.p90Seconds)}` : " · no history"}` : job.queueReason || "Start unknown";
+      const history = job.estimate;
+      let estimate = blocked ? job.blockedReason : job.queueReason || "Start unknown";
+      let estimateTitle = "";
+      if (!blocked && job.predictedStartAt) {
+        estimate = `Likely start ${clock(job.predictedStartAt)}`;
+        if (history?.sampleSize) {
+          estimate += ` · P90 ${minutes(history.p90Seconds)}`;
+          if (Number.isFinite(history.averageSeconds)) {
+            estimate += ` · avg ${minutes(history.averageSeconds)}`;
+            estimateTitle = `${history.sampleSize} matching completed jobs in the last 24 hours`;
+          }
+        } else {
+          estimate += " · no 24h history";
+        }
+      }
       const source = jobSource(job);
-      return `<a class="queue-item ${blocked ? "blocked" : ""}" data-job-id="${escapeHtml(job.id)}"${githubLink(job)}><div><div class="queue-title">${escapeHtml(job.workflow)} · ${escapeHtml(job.name)}</div><div class="queue-meta">${escapeHtml(source)} · waiting ${minutes(job.queueSeconds)} · ${escapeHtml((job.labels || []).join(", ") || "runner labels unavailable")}</div></div><div class="queue-estimate">${escapeHtml(estimate)}</div></a>`;
+      return `<a class="queue-item ${blocked ? "blocked" : ""}" data-job-id="${escapeHtml(job.id)}"${githubLink(job)}><div><div class="queue-title">${escapeHtml(job.workflow)} · ${escapeHtml(job.name)}</div><div class="queue-meta">${escapeHtml(source)} · waiting ${minutes(job.queueSeconds)} · ${escapeHtml((job.labels || []).join(", ") || "runner labels unavailable")}</div></div><div class="queue-estimate" title="${escapeHtml(estimateTitle)}">${escapeHtml(estimate)}</div></a>`;
     }).join("");
   }
   function renderActive(jobs) {
