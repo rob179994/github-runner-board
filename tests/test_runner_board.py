@@ -130,17 +130,139 @@ class RunnerBoardTests(unittest.TestCase):
                 state["lanes"],
             )
 
-    def test_duration_stats_report_median_and_p90(self):
+    def test_summary_clips_parallel_jobs_to_window_and_excludes_unassigned_cancellations(self):
         with tempfile.TemporaryDirectory() as directory:
             store = MODULE.BoardStore(Path(directory))
-            store.add_samples([
-                (str(index), "CI", "backend", "mini-linux", duration, "2026-09-22T00:00:00Z")
-                for index, duration in enumerate((10, 20, 30, 40, 100))
+            now = MODULE.parse_timestamp("2026-12-10T13:30:00Z")
+            completed = "2026-12-09T14:30:00Z"
+            early = "2026-12-09T12:30:00Z"
+            jobs = [
+                ("self-hosted", 7, "runner-a", ["mini-linux"], early, 7200, "success"),
+                ("hosted", 8, "GitHub Actions 8", ["ubuntu-latest"], "2026-12-09T14:00:00Z", 1800, "cancelled"),
+                ("never-assigned", 0, "", ["mini-linux"], early, 7200, "cancelled"),
+            ]
+            store.add_executions([
+                {
+                    "jobId": job_id,
+                    "workflow": "CI",
+                    "name": "test",
+                    "runnerId": runner_id,
+                    "runner": runner_name,
+                    "labels": labels,
+                    "startedAt": started,
+                    "completedAt": completed,
+                    "durationSeconds": runtime,
+                    "conclusion": conclusion,
+                }
+                for job_id, runner_id, runner_name, labels, started, runtime, conclusion in jobs
             ])
-            stats = store.duration_stats()[MODULE.BoardStore.key("CI", "backend", "mini-linux")]
-            self.assertEqual(stats["p50Seconds"], 30)
-            self.assertEqual(stats["p90Seconds"], 100)
-            self.assertEqual(stats["sampleSize"], 5)
+            store.add_samples([
+                ("self-hosted", "CI", "test", "mini-linux", 7200, completed),
+                ("never-assigned", "CI", "test", "mini-linux", 7200, completed),
+            ])
+            collector = MODULE.Collector(MODULE.GitHubClient("owner/repository"), store)
+            with patch.object(MODULE, "utc_now", return_value=now):
+                state = collector._build_state([], [], MODULE.timestamp(now), [])
+
+            self.assertEqual([job["id"] for job in state["history"]], ["self-hosted", "hosted"])
+            self.assertEqual(state["historySummary"], {
+                "completedJobs": 2,
+                "runnerSeconds": 5400,
+                "averageJobSeconds": 4500,
+            })
+            stats = store.duration_stats(now - MODULE.dt.timedelta(hours=24), now)
+            self.assertEqual(stats[MODULE.BoardStore.key("CI", "test", "mini-linux")]["sampleSize"], 1)
+            self.assertEqual(stats[MODULE.BoardStore.key("CI", "test", None)]["sampleSize"], 2)
+
+    def test_duration_stats_use_the_rolling_window_and_prune_expired_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = MODULE.BoardStore(Path(directory))
+            now = MODULE.parse_timestamp("2026-12-10T13:30:00Z")
+            cutoff = now - MODULE.dt.timedelta(hours=24)
+            store.add_samples([
+                (str(index), "CI", "backend", "mini-linux", duration, completed_at)
+                for index, (duration, completed_at) in enumerate([
+                    (86400, "2026-12-09T13:29:59Z"),
+                    (100, "2026-12-09T13:30:00Z"),
+                    (10, "2026-12-10T13:29:59Z"),
+                    (20, "2026-12-10T13:30:00Z"),
+                    (40, "2026-12-10T13:30:01Z"),
+                ])
+            ])
+            collector = MODULE.Collector(MODULE.GitHubClient("owner/repository"), store)
+            key = MODULE.BoardStore.key("CI", "backend", "mini-linux")
+            with patch.object(MODULE, "utc_now", return_value=now):
+                collector._build_state([], [], MODULE.timestamp(now), [])
+            self.assertEqual(store.duration_stats(cutoff, now)[key], {
+                "p50Seconds": 20, "p90Seconds": 100, "averageSeconds": 43, "sampleSize": 3,
+            })
+            self.assertIsNone(store.connection.execute("SELECT job_id FROM duration_samples WHERE job_id = '0'").fetchone())
+
+            later = now + MODULE.dt.timedelta(seconds=1)
+            with patch.object(MODULE, "utc_now", return_value=later):
+                collector._build_state([], [], MODULE.timestamp(later), [])
+            self.assertEqual(store.duration_stats(later - MODULE.dt.timedelta(hours=24), later)[key], {
+                "p50Seconds": 20, "p90Seconds": 40, "averageSeconds": 23, "sampleSize": 3,
+            })
+            self.assertIsNone(store.connection.execute("SELECT job_id FROM duration_samples WHERE job_id = '1'").fetchone())
+
+    def test_live_forecast_updates_when_a_job_completes_in_an_active_workflow(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = MODULE.BoardStore(Path(directory))
+            now = MODULE.parse_timestamp("2026-12-10T13:30:00Z")
+            runner = {"id": 7, "name": "runner-a", "status": "online", "labels": ["self-hosted", "mini-linux"]}
+            run = {"id": 42, "workflow_name": "CI", "status": "in_progress"}
+            completed = {
+                "id": 1, "name": "backend", "status": "completed", "runner_id": 7, "runner_name": "runner-a",
+                "labels": ["mini-linux"], "started_at": "2026-12-10T13:27:00Z", "completed_at": "2026-12-10T13:29:00Z",
+            }
+            queued = {"id": 2, "name": "backend", "status": "queued", "labels": ["mini-linux"]}
+            client = MODULE.GitHubClient("owner/repository")
+            collector = MODULE.Collector(client, store)
+            with (
+                patch.object(MODULE, "utc_now", return_value=now),
+                patch.object(client, "runners", return_value=[runner]),
+                patch.object(client, "active_runs", return_value=[run]),
+                patch.object(client, "jobs", side_effect=[[queued], [completed, queued]]),
+                patch.object(collector, "_start_history_refresh"),
+            ):
+                first = collector.refresh()["jobs"][0]
+                second = collector.refresh()["jobs"][0]
+            self.assertEqual(first["estimate"]["sampleSize"], 0)
+            self.assertEqual(first["predictedEndAt"], "2026-12-10T13:45:00Z")
+            self.assertEqual(second["estimate"], {
+                "p50Seconds": 120, "p90Seconds": 120, "averageSeconds": 120, "sampleSize": 1,
+            })
+            self.assertEqual(second["predictedEndAt"], "2026-12-10T13:32:00Z")
+
+    def test_history_refetches_a_changed_workflow_and_replaces_corrected_durations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = MODULE.BoardStore(Path(directory))
+            now = MODULE.parse_timestamp("2026-12-10T13:30:00Z")
+            cutoff = now - MODULE.dt.timedelta(hours=24)
+            run = {"id": 42, "workflow_name": "CI", "status": "completed", "updated_at": "2026-12-10T13:29:00Z"}
+            completed = {
+                "id": 1, "name": "backend", "status": "completed", "runner_id": 7, "labels": ["mini-linux"],
+                "started_at": "2026-12-10T13:27:00Z", "completed_at": "2026-12-10T13:29:00Z",
+            }
+            client = MODULE.GitHubClient("owner/repository")
+            collector = MODULE.Collector(client, store)
+            key = MODULE.BoardStore.key("CI", "backend", "mini-linux")
+            with (
+                patch.object(MODULE, "utc_now", return_value=now),
+                patch.object(client, "completed_runs_since", return_value=[run]),
+                patch.object(client, "jobs", side_effect=[[completed], [{**completed, "completed_at": "2026-12-10T13:30:00Z"}]]) as fetch,
+            ):
+                collector._refresh_history()
+                self.assertEqual(store.duration_stats(cutoff, now)[key]["p90Seconds"], 120)
+                collector._refresh_history()
+                fetch.assert_called_once_with(42, all_attempts=True)
+                run["updated_at"] = "2026-12-10T13:30:00Z"
+                collector._refresh_history()
+                self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(store.duration_stats(cutoff, now)[key], {
+                "p50Seconds": 180, "p90Seconds": 180, "averageSeconds": 180, "sampleSize": 1,
+            })
 
     def test_runner_matches_all_required_labels(self):
         runner = {"labels": [{"name": "self-hosted"}, {"name": "linux"}, {"name": "mini-linux"}]}
@@ -152,7 +274,8 @@ class RunnerBoardTests(unittest.TestCase):
         self.assertEqual(MODULE.lane_from_labels(["self-hosted", "linux", "mini-linux"]), "mini-linux")
         self.assertEqual(MODULE.lane_from_labels(["self-hosted", "macos"]), "macos")
         self.assertEqual(MODULE.lane_from_labels(["self-hosted", "arm64", "gpu"]), "arm64")
-        self.assertIsNone(MODULE.lane_from_labels(["ubuntu-latest"]))
+        self.assertEqual(MODULE.lane_from_labels(["mini-linux"]), "mini-linux")
+        self.assertEqual(MODULE.lane_from_labels(["ubuntu-latest"]), MODULE.GITHUB_HOSTED_LANE_ID)
 
     def test_queued_job_does_not_use_github_placeholder_started_at(self):
         collector = MODULE.Collector.__new__(MODULE.Collector)
@@ -283,7 +406,7 @@ class RunnerBoardTests(unittest.TestCase):
             self.assertEqual(state["history"][0]["runner"], "github-hosted")
             self.assertEqual(state["history"][0]["pullRequestNumber"], 624)
             self.assertEqual(state["history"][0]["pullRequestUrl"], "https://github.com/owner/repository/pull/624")
-            self.assertTrue(MODULE.is_github_hosted_job({"historical": True, "runnerId": 0, "runner": "", "labels": ["mini-linux"]}))
+            self.assertFalse(MODULE.is_github_hosted_job({"historical": True, "runnerId": 0, "runner": "", "labels": ["mini-linux"]}))
             self.assertFalse(MODULE.is_github_hosted_job({"status": "queued", "runnerId": 0, "runner": None, "labels": ["mini-linux"]}))
 
     def test_html_contains_mobile_view_and_background_refresh_copy(self):
@@ -292,11 +415,11 @@ class RunnerBoardTests(unittest.TestCase):
         self.assertIn("updates in background", html)
         self.assertIn("/api/state", html)
         self.assertIn("--track-width", html)
-        self.assertIn('id="completed-runs"', html)
+        self.assertIn('id="completed-jobs"', html)
         self.assertIn('id="runner-time"', html)
         self.assertIn('id="average-duration"', html)
         self.assertIn('Oldest queue wait', html)
-        self.assertIn("const totalRuntime = history.reduce", html)
+        self.assertIn("data.historySummary", html)
         self.assertIn("const duration = (seconds)", html)
         self.assertIn("scrollLeft", html)
         self.assertIn("Now ${clock(now)}", html)

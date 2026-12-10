@@ -30,7 +30,9 @@ DEFAULT_PORT = 8765
 DEFAULT_HOST = "127.0.0.1"
 UNKNOWN_DURATION_SECONDS = 15 * 60
 HISTORY_LOOKBACK_SECONDS = 24 * 60 * 60
+HISTORY_RECHECK_SECONDS = 10 * 60
 GITHUB_HOSTED_LANE_ID = "github-hosted"
+EXECUTION_HAS_RUNNER_SQL = "(COALESCE(e.runner_id, '') NOT IN ('', '0') OR COALESCE(e.runner_name, '') <> '')"
 SCRIPT_DIR = Path(__file__).resolve().parent
 HTML_PATH = SCRIPT_DIR / "static" / "index.html"
 LAUNCH_AGENT_LABEL = "io.github.runner-board"
@@ -134,8 +136,8 @@ def tailscale_address() -> str:
 
 def lane_from_labels(labels: list[str] | None) -> str | None:
     labels = labels or []
-    if "self-hosted" not in labels:
-        return None
+    if is_github_hosted_labels(labels):
+        return GITHUB_HOSTED_LANE_ID
     ignored = {"self-hosted", "linux", "macos", "windows"}
     for label in labels:
         if label not in ignored and not label.startswith(("ubuntu-", "windows-", "macos-")):
@@ -163,8 +165,6 @@ def is_github_hosted_labels(labels: list[str] | None) -> bool:
 
 
 def is_github_hosted_job(job: dict[str, Any]) -> bool:
-    if job.get("historical") and job.get("runnerId") in (0, "0"):
-        return True
     runner = job.get("runner")
     return is_github_hosted_labels(job.get("labels")) or (
         isinstance(runner, str) and runner.startswith("GitHub Actions ")
@@ -260,14 +260,12 @@ class GitHubClient:
                 runs[run["id"]] = run
         return self.add_workflow_names(sorted(runs.values(), key=lambda run: run.get("created_at", "")))
 
-    def jobs(self, run_id: int) -> list[dict[str, Any]]:
-        return self.api_list(f"actions/runs/{run_id}/jobs?filter=latest", "jobs")
-
-    def completed_runs(self, limit: int) -> list[dict[str, Any]]:
-        return self.api_list("actions/runs?status=completed", "workflow_runs", limit=limit)
+    def jobs(self, run_id: int, *, all_attempts: bool = False) -> list[dict[str, Any]]:
+        job_filter = "all" if all_attempts else "latest"
+        return self.api_list(f"actions/runs/{run_id}/jobs?filter={job_filter}", "jobs")
 
     def completed_runs_since(self, cutoff: str) -> list[dict[str, Any]]:
-        """Read completed runs until the API's newest-first history is older than cutoff."""
+        """Read recent completed runs, allowing for updates out of creation order."""
         runs: list[dict[str, Any]] = []
         page = 1
         cutoff_time = parse_timestamp(cutoff)
@@ -277,17 +275,13 @@ class GitHubClient:
             if not isinstance(page_items, list):
                 break
             page_runs = [item for item in page_items if isinstance(item, dict)]
-            runs.extend(
+            recent_runs = [
                 run for run in page_runs
-                if (not cutoff_time or parse_timestamp(run.get("updated_at") or run.get("created_at")) is None
-                    or parse_timestamp(run.get("updated_at") or run.get("created_at")) >= cutoff_time)
-            )
-            timestamps = [
-                parsed
-                for parsed in (parse_timestamp(run.get("updated_at") or run.get("created_at")) for run in page_runs)
-                if parsed
+                if not cutoff_time or (updated := parse_timestamp(run.get("updated_at") or run.get("created_at"))) is None
+                or updated >= cutoff_time
             ]
-            if len(page_runs) < 100 or (cutoff_time and timestamps and min(timestamps) < cutoff_time):
+            runs.extend(recent_runs)
+            if len(page_runs) < 100 or not recent_runs:
                 break
             page += 1
         return self.add_workflow_names(runs)
@@ -380,19 +374,45 @@ class BoardStore:
                 samples,
             )
 
-    def duration_stats(self) -> dict[str, dict[str, float | int]]:
+    def prune_duration_samples(self, cutoff: dt.datetime) -> None:
+        with self.lock, self.connection:
+            self.connection.execute(
+                "DELETE FROM duration_samples WHERE julianday(completed_at) < julianday(?)",
+                (timestamp(cutoff),),
+            )
+
+    def duration_stats(self, cutoff: dt.datetime, now: dt.datetime) -> dict[str, dict[str, float | int]]:
+        window = (timestamp(cutoff), timestamp(now))
         with self.lock:
+            # Older data can have a duration sample without a corresponding job execution.
             rows = self.connection.execute(
-                "SELECT workflow, job_name, lane, duration_seconds FROM duration_samples"
+                f"""
+                SELECT e.workflow, e.job_name, e.labels_json, NULL, e.duration_seconds
+                FROM job_executions e
+                WHERE julianday(e.completed_at) BETWEEN julianday(?) AND julianday(?)
+                  AND e.status = 'completed' AND {EXECUTION_HAS_RUNNER_SQL}
+                UNION ALL
+                SELECT s.workflow, s.job_name, NULL, NULLIF(s.lane, 'unknown'), s.duration_seconds
+                FROM duration_samples s
+                WHERE julianday(s.completed_at) BETWEEN julianday(?) AND julianday(?)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM job_executions e
+                    WHERE e.job_id = s.job_id
+                )
+                """,
+                (*window, *window),
             ).fetchall()
         grouped: dict[str, list[float]] = {}
-        for workflow, job_name, lane, duration in rows:
-            grouped.setdefault(self.key(workflow, job_name, lane), []).append(duration)
+        for workflow, job_name, labels_json, saved_lane, duration in rows:
+            lane = lane_from_labels(json.loads(labels_json)) if labels_json is not None else saved_lane
+            if lane:
+                grouped.setdefault(self.key(workflow, job_name, lane), []).append(duration)
             grouped.setdefault(self.key(workflow, job_name, None), []).append(duration)
         return {
             key: {
                 "p50Seconds": round(statistics.median(values)),
                 "p90Seconds": round(quantile(values, 0.9)),
+                "averageSeconds": round(statistics.mean(values)),
                 "sampleSize": len(values),
             }
             for key, values in grouped.items()
@@ -465,20 +485,21 @@ class BoardStore:
                 rows,
             )
 
-    def recent_executions(self, cutoff: str) -> list[dict[str, Any]]:
+    def recent_executions(self, cutoff: dt.datetime, now: dt.datetime) -> list[dict[str, Any]]:
         with self.lock:
             rows = self.connection.execute(
-                """
+                f"""
                 SELECT e.job_id, e.run_id, e.workflow, e.job_name, e.runner_id, e.runner_name, e.labels_json,
                        e.status, e.conclusion, e.created_at, e.started_at, e.completed_at, e.html_url,
                        e.duration_seconds, e.head_branch, e.event, e.pull_request_number, e.pull_request_url,
                        e.run_display_title, f.predicted_start_at, f.predicted_end_at
                 FROM job_executions e
                 LEFT JOIN job_forecasts f ON f.job_id = e.job_id
-                WHERE e.completed_at >= ? OR (e.started_at IS NOT NULL AND e.started_at >= ?)
+                WHERE julianday(e.completed_at) BETWEEN julianday(?) AND julianday(?)
+                  AND {EXECUTION_HAS_RUNNER_SQL}
                 ORDER BY COALESCE(e.started_at, e.completed_at)
                 """,
-                (cutoff, cutoff),
+                (timestamp(cutoff), timestamp(now)),
             ).fetchall()
         executions = []
         for (
@@ -505,7 +526,7 @@ class BoardStore:
             predicted_end_at,
         ) in rows:
             labels = json.loads(labels_json)
-            github_hosted = is_github_hosted_job({"historical": True, "labels": labels, "runner": runner_name, "runnerId": runner_id})
+            github_hosted = is_github_hosted_job({"labels": labels, "runner": runner_name})
             display_runner_id = GITHUB_HOSTED_LANE_ID if github_hosted else runner_id
             display_runner_name = GITHUB_HOSTED_LANE_ID if github_hosted else runner_name
             executions.append({
@@ -572,14 +593,13 @@ class BoardStore:
 
 
 class Collector:
-    def __init__(self, client: GitHubClient, store: BoardStore, history_runs: int = 30):
+    def __init__(self, client: GitHubClient, store: BoardStore):
         self.client = client
         self.store = store
-        self.history_runs = history_runs
-        self.last_history_refresh = 0.0
         self.history_refreshing = False
         self.history_lock = threading.Lock()
         self.history_error: str | None = None
+        self.history_versions: dict[int, tuple[str | None, int | None, float]] = {}
         self.last_state: dict[str, Any] | None = None
 
     def refresh(self) -> dict[str, Any]:
@@ -595,6 +615,7 @@ class Collector:
                 except Exception as error:  # A single disappearing run must not hide the board.
                     errors.append(f"{run.get('workflow_name') or run.get('name', 'workflow')}: {format_error(error)}")
                     jobs = []
+                self._record_completed_jobs(run, jobs)
                 active_jobs = [job for job in jobs if job.get("status") in ACTIVE_STATUSES]
                 if not active_jobs:
                     active_jobs = [
@@ -607,8 +628,7 @@ class Collector:
                 for job in active_jobs:
                     current_jobs.append(self._normalise_job(run, job))
 
-            if time.monotonic() - self.last_history_refresh >= 600:
-                self._start_history_refresh()
+            self._start_history_refresh()
             if self.history_error:
                 errors.append(f"history: {self.history_error}")
 
@@ -641,7 +661,6 @@ class Collector:
             if self.history_refreshing:
                 return
             self.history_refreshing = True
-            self.last_history_refresh = time.monotonic()
         threading.Thread(target=self._refresh_history_in_background, name="runner-board-history", daemon=True).start()
 
     def _refresh_history_in_background(self) -> None:
@@ -655,77 +674,48 @@ class Collector:
                 self.history_refreshing = False
 
     def _refresh_history(self) -> None:
-        samples: list[tuple[str, str, str, str, float, str]] = []
-        executions: list[dict[str, Any]] = []
-        cutoff = timestamp(utc_now() - dt.timedelta(seconds=HISTORY_LOOKBACK_SECONDS)) or ""
-        runs = self.client.completed_runs_since(cutoff)
-        run_contexts = []
+        cutoff = utc_now() - dt.timedelta(seconds=HISTORY_LOOKBACK_SECONDS)
+        runs = self.client.completed_runs_since(timestamp(cutoff) or "")
+        checked_at = time.monotonic()
+        versions = {}
+        errors = []
         for run in runs:
-            pull_requests = run.get("pull_requests") or []
-            pull_request = pull_requests[0] if pull_requests else {}
-            pull_request_number = pull_request.get("number")
-            run_contexts.append({
-                "runId": run.get("id"),
-                "headBranch": run.get("head_branch"),
-                "event": run.get("event"),
-                "pullRequestNumber": pull_request_number,
-                "pullRequestUrl": pull_request.get("html_url") or (
-                    f"https://github.com/{self.client.repository}/pull/{pull_request_number}"
-                    if pull_request_number else None
-                ),
-                "runDisplayTitle": run.get("display_title"),
-            })
-        self.store.update_execution_context(run_contexts)
-        for run in runs:
-            try:
-                jobs = self.client.jobs(run["id"])
-            except Exception:
+            run_id = run["id"]
+            updated_at, attempt = run.get("updated_at"), run.get("run_attempt")
+            previous = self.history_versions.get(run_id)
+            if previous and previous[:2] == (updated_at, attempt) and checked_at - previous[2] < HISTORY_RECHECK_SECONDS:
+                versions[run_id] = previous
                 continue
-            for job in jobs:
-                duration = seconds_between(job.get("started_at"), job.get("completed_at"))
-                if not duration or job.get("id") is None:
-                    continue
-                labels = job.get("runner_labels") or job.get("labels") or []
-                lane = lane_from_labels(labels) or "unknown"
-                pull_requests = run.get("pull_requests") or []
-                pull_request = pull_requests[0] if pull_requests else {}
-                pull_request_number = pull_request.get("number")
-                execution = {
-                    "jobId": job["id"],
-                    "runId": run.get("id"),
-                    "workflow": run.get("workflow_name") or run.get("name", "Workflow"),
-                    "name": job.get("name", "Job"),
-                    "runnerId": job.get("runner_id"),
-                    "runner": job.get("runner_name"),
-                    "labels": labels,
-                    "status": job.get("status", "completed"),
-                    "conclusion": job.get("conclusion"),
-                    "createdAt": job.get("created_at") or run.get("created_at"),
-                    "startedAt": job.get("started_at"),
-                    "completedAt": job.get("completed_at"),
-                    "htmlUrl": job.get("html_url") or run.get("html_url"),
-                    "durationSeconds": duration,
-                    "headBranch": run.get("head_branch"),
-                    "event": run.get("event"),
-                    "pullRequestNumber": pull_request_number,
-                    "pullRequestUrl": pull_request.get("html_url") or (
-                        f"https://github.com/{self.client.repository}/pull/{pull_request_number}"
-                        if pull_request_number else None
-                    ),
-                    "runDisplayTitle": run.get("display_title"),
-                }
-                executions.append(execution)
-                samples.append(
-                    (
-                        str(job["id"]),
-                        run.get("workflow_name") or run.get("name", "Workflow"),
-                        job.get("name", "Job"),
-                        lane,
-                        duration,
-                        job.get("completed_at") or timestamp(utc_now()) or "",
-                    )
-                )
-        self.store.add_samples(samples)
+            try:
+                jobs = self.client.jobs(run_id, all_attempts=True)
+            except Exception as error:
+                errors.append(format_error(error))
+                continue
+            self._record_completed_jobs(run, jobs)
+            versions[run_id] = (updated_at, attempt, checked_at)
+        self.history_versions = versions
+        if errors:
+            raise RuntimeError(errors[0])
+
+    def _record_completed_jobs(self, run: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
+        cutoff = utc_now() - dt.timedelta(seconds=HISTORY_LOOKBACK_SECONDS)
+        executions = []
+        for job in jobs:
+            if job.get("status", "completed") != "completed" or job.get("id") is None:
+                continue
+            if job.get("runner_id") in (None, 0, "0", "") and not job.get("runner_name"):
+                continue  # GitHub can report timestamps for jobs cancelled before assignment.
+            started_at = parse_timestamp(job.get("started_at"))
+            completed_at = parse_timestamp(job.get("completed_at"))
+            if not started_at or not completed_at or completed_at < cutoff or completed_at <= started_at:
+                continue
+            executions.append({
+                **self._normalise_job(run, job),
+                "jobId": job["id"],
+                "status": "completed",
+                "startedAt": job["started_at"],
+                "durationSeconds": (completed_at - started_at).total_seconds(),
+            })
         self.store.add_executions(executions)
 
     def _normalise_job(self, run: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
@@ -771,10 +761,17 @@ class Collector:
         captured_at: str | None,
         errors: list[str],
     ) -> dict[str, Any]:
-        stats = self.store.duration_stats()
         now = utc_now()
-        cutoff = timestamp(now - dt.timedelta(seconds=HISTORY_LOOKBACK_SECONDS)) or ""
-        history = self.store.recent_executions(cutoff)
+        cutoff = now - dt.timedelta(seconds=HISTORY_LOOKBACK_SECONDS)
+        self.store.prune_duration_samples(cutoff)
+        stats = self.store.duration_stats(cutoff, now)
+        history = self.store.recent_executions(cutoff, now)
+        runner_seconds = 0.0
+        for job in history:
+            started_at = parse_timestamp(job["startedAt"])
+            completed_at = parse_timestamp(job["completedAt"])
+            if started_at and completed_at:
+                runner_seconds += max(0.0, (min(completed_at, now) - max(started_at, cutoff)).total_seconds())
         runner_rows = [
             {
                 "id": runner.get("id"),
@@ -789,7 +786,7 @@ class Collector:
         for job in jobs:
             stat = self._estimate(job, stats)
             if not stat:
-                stat = {"p50Seconds": None, "p90Seconds": None, "sampleSize": 0}
+                stat = {"p50Seconds": None, "p90Seconds": None, "averageSeconds": None, "sampleSize": 0}
             job["queueSeconds"] = seconds_between(job.get("createdAt"), job.get("startedAt")) or 0
             job["elapsedSeconds"] = seconds_between(job.get("startedAt")) if job.get("startedAt") else None
             job["estimate"] = stat
@@ -830,6 +827,11 @@ class Collector:
             "lanes": lanes,
             "jobs": jobs,
             "history": history,
+            "historySummary": {
+                "completedJobs": len(history),
+                "runnerSeconds": runner_seconds,
+                "averageJobSeconds": sum(job["durationSeconds"] for job in history) / len(history) if history else None,
+            },
         }
 
     @staticmethod

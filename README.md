@@ -76,7 +76,8 @@ Other service managers can run the equivalent `runner-board serve` command.
 ## What it shows
 
 - online, busy and offline self-hosted runners;
-- live queue metrics plus completed-run count, total runner time, and average duration for the previous 24 hours;
+- live queue metrics and a 24-hour summary of jobs that finished after being assigned a runner;
+- total runner time from those jobs inside the 24-hour window, summed across self-hosted and GitHub-hosted runners, plus their average full job duration;
 - active, queued, pending and waiting jobs;
 - queued, active and completed-action sections;
 - per-runner timeline with a live current-time marker, a 5-minute default grid, round zoom ranges from 1 minute to 6 hours, and a scrollable 24-hour history window;
@@ -84,13 +85,14 @@ Other service managers can run the equivalent `runner-board serve` command.
 - one consolidated `github-hosted` timeline row for GitHub-hosted workflows;
 - completed jobs mapped to runner-name rows for the previous 24 hours;
 - branch and pull-request context with GitHub links;
-- p50/p90 duration estimates from recent completed jobs;
+- average job duration and P90 from matching jobs that completed in the rolling 24-hour window;
 - stale-data warnings when the collector cannot refresh.
 
 GitHub does not expose a guaranteed queue order. Start and finish times are therefore forecasts,
 not promises. Jobs that have not yet received their runner labels remain unassigned rather than
-being reported as a false runner mismatch. Historical timeline display is intentionally limited
-to the previous 24 hours; older executions remain available locally for duration estimates.
+being reported as a false runner mismatch. P90 is the shortest observed duration that covers
+at least 90% of the matching samples and drives timeline forecasts. The collector recalculates estimates on each
+poll, using the same runner lane when possible, and deletes expired duration samples.
 
 ## Development
 
