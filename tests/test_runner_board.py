@@ -101,6 +101,9 @@ class RunnerBoardTests(unittest.TestCase):
                 [],
             )
             self.assertEqual([job["id"] for job in state["history"]], ["recent"])
+            self.assertIsNone(
+                store.connection.execute("SELECT job_id FROM job_executions WHERE job_id = 'old'").fetchone()
+            )
             self.assertIn({"id": "7", "label": "runner-a", "runnerId": 7}, state["lanes"])
             self.assertEqual(state["history"][0]["pullRequestNumber"], 624)
 
@@ -186,6 +189,7 @@ class RunnerBoardTests(unittest.TestCase):
                 "durationSeconds": 120,
             }
             store.add_executions([
+                {**original, "jobId": 98, "status": "in_progress"},
                 {**original, "jobId": 100},
                 original,
                 {**original, "jobId": 101, "startedAt": "2026-12-10T13:24:00Z", "completedAt": "2026-12-10T13:26:00Z"},
