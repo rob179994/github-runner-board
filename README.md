@@ -104,6 +104,13 @@ python3 -m py_compile github_runner_board/__init__.py
 The first release supports one GitHub.com repository at a time and uses the authenticated `gh` CLI.
 The board remains read-only: it does not dispatch, cancel, reorder, or modify workflows.
 
+### Agent workflow
+
+Follow the [shared skills installation guide](https://github.com/rob179994/agent-skills#install-once-per-user-account)
+once per user account. Use `start` to orient a session, `post-task` to verify changes, `local-ci`
+to reproduce CI jobs, `ship` to deliver changes, and `wrap-up` to hand off work.
+See [AGENTS.md](AGENTS.md) for this project's checklist and delivery policy.
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
