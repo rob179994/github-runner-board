@@ -91,8 +91,9 @@ Other service managers can run the equivalent `runner-board serve` command.
 GitHub does not expose a guaranteed queue order. Start and finish times are therefore forecasts,
 not promises. Jobs that have not yet received their runner labels remain unassigned rather than
 being reported as a false runner mismatch. P90 is the shortest observed duration that covers
-at least 90% of the matching samples and drives timeline forecasts. The collector recalculates estimates on each
-poll, using the same runner lane when possible, and deletes expired duration samples.
+at least 90% of the matching samples and drives timeline forecasts. The collector recalculates
+estimates on each poll, using the same runner lane when possible. It deletes execution records
+and duration samples once their completion timestamps are older than 24 hours.
 
 ## Development
 

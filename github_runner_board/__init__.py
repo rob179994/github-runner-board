@@ -46,7 +46,7 @@ RECENT_EXECUTIONS_SQL = f"""
         ) AS execution_rank
         FROM job_executions e
         WHERE julianday(e.completed_at) BETWEEN julianday(?) AND julianday(?)
-          AND {EXECUTION_HAS_RUNNER_SQL}
+          AND e.status = 'completed' AND {EXECUTION_HAS_RUNNER_SQL}
     )
 """
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -307,7 +307,7 @@ class BoardStore:
     def __init__(self, data_dir: Path):
         data_dir.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(data_dir / "runner-board.sqlite3", check_same_thread=False)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         with self.connection:
             self.connection.execute(
                 """
@@ -390,12 +390,20 @@ class BoardStore:
                 samples,
             )
 
-    def prune_duration_samples(self, cutoff: dt.datetime) -> None:
+    def history_window(
+        self, cutoff: dt.datetime, now: dt.datetime
+    ) -> tuple[dict[str, dict[str, float | int]], list[dict[str, Any]]]:
         with self.lock, self.connection:
+            cutoff_value = (timestamp(cutoff),)
             self.connection.execute(
                 "DELETE FROM duration_samples WHERE julianday(completed_at) < julianday(?)",
-                (timestamp(cutoff),),
+                cutoff_value,
             )
+            self.connection.execute(
+                "DELETE FROM job_executions WHERE julianday(completed_at) < julianday(?)",
+                cutoff_value,
+            )
+            return self.duration_stats(cutoff, now), self.recent_executions(cutoff, now)
 
     def duration_stats(self, cutoff: dt.datetime, now: dt.datetime) -> dict[str, dict[str, float | int]]:
         window = (timestamp(cutoff), timestamp(now))
@@ -405,7 +413,7 @@ class BoardStore:
                 RECENT_EXECUTIONS_SQL + """
                 SELECT e.workflow, e.job_name, e.labels_json, NULL, e.duration_seconds
                 FROM recent_executions e
-                WHERE e.execution_rank = 1 AND e.status = 'completed'
+                WHERE e.execution_rank = 1
                 UNION ALL
                 SELECT s.workflow, s.job_name, NULL, NULLIF(s.lane, 'unknown'), s.duration_seconds
                 FROM duration_samples s
@@ -777,9 +785,7 @@ class Collector:
     ) -> dict[str, Any]:
         now = utc_now()
         cutoff = now - dt.timedelta(seconds=HISTORY_LOOKBACK_SECONDS)
-        self.store.prune_duration_samples(cutoff)
-        stats = self.store.duration_stats(cutoff, now)
-        history = self.store.recent_executions(cutoff, now)
+        stats, history = self.store.history_window(cutoff, now)
         runner_seconds = 0.0
         for job in history:
             started_at = parse_timestamp(job["startedAt"])
