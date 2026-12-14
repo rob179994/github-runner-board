@@ -163,9 +163,12 @@
     const runners = data.runners || [], jobs = data.jobs || [], history = data.history || [];
     const queued = jobs
       .filter((job) => !job.runner && WAITING_STATUSES.has(job.status))
-      .sort((left, right) => timeOr(left.predictedStartAt, Number.MAX_SAFE_INTEGER) -
-        timeOr(right.predictedStartAt, Number.MAX_SAFE_INTEGER));
-    const active = jobs.filter((job) => job.runner || job.status === "in_progress");
+      .sort((left, right) => timeOr(right.predictedStartAt, Number.MAX_SAFE_INTEGER) -
+        timeOr(left.predictedStartAt, Number.MAX_SAFE_INTEGER));
+    const active = jobs
+      .filter((job) => job.runner || job.status === "in_progress")
+      .sort((left, right) => timeOr(right.startedAt, Number.MAX_SAFE_INTEGER) -
+        timeOr(left.startedAt, Number.MAX_SAFE_INTEGER));
     $("repository").textContent = data.repository || "GitHub Actions";
     $("online").textContent = runners.filter((runner) => runner.status === "online").length;
     $("busy").textContent = runners.filter((runner) => runner.busy).length;
